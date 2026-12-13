@@ -73,7 +73,7 @@ jobs:
           """ % pkg)
               w("app/src/main/AndroidManifest.xml", """<manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.INTERNET"/>
-            <application android:label="ZIP2APK App" android:theme="@android:style/Theme.Black.NoTitleBar">
+            <application android:label="NOVA AI" android:theme="@android:style/Theme.Black.NoTitleBar">
               <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
@@ -85,11 +85,32 @@ jobs:
           """)
               w("app/src/main/java/com/zip2apk/web/MainActivity.java", """package com.zip2apk.web;
           import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.speech.RecognizerIntent;
           import android.os.Bundle;
           import android.webkit.*;
           import androidx.webkit.WebViewAssetLoader;
           public class MainActivity extends Activity {
             private WebView web;
+            private ValueCallback<Uri[]> pick;
+            @JavascriptInterface public void start() {
+              runOnUiThread(() -> {
+                try {
+                  startActivityForResult(new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM), 2);
+                } catch (Exception e) { android.widget.Toast.makeText(this, "Голосовой ввод недоступен", 0).show(); }
+              });
+            }
+            @Override protected void onActivityResult(int code, int result, Intent data) {
+              if (code == 1 && pick != null) {
+                pick.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data));
+                pick = null;
+              } else if (code == 2 && result == RESULT_OK && data != null) {
+                String said = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).get(0);
+                web.evaluateJavascript("window.novaSpeech&&novaSpeech(" + org.json.JSONObject.quote(said) + ")", null);
+              }
+            }
             @Override protected void onCreate(Bundle state) {
               super.onCreate(state);
               web = new WebView(this);
@@ -100,6 +121,15 @@ jobs:
               web.setWebViewClient(new WebViewClient() {
                 @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
                   return loader.shouldInterceptRequest(r.getUrl());
+                }
+              });
+              web.addJavascriptInterface(this, "NovaVoice");
+              web.setWebChromeClient(new WebChromeClient() {
+                @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                  if (pick != null) pick.onReceiveValue(null);
+                  pick = cb;
+                  try { startActivityForResult(p.createIntent(), 1); } catch (Exception e) { pick = null; return false; }
+                  return true;
                 }
               });
               setContentView(web);
