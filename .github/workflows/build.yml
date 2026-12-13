@@ -1,0 +1,148 @@
+name: ZIP2APK by xkrellix
+on:
+  push:
+    paths: ['*.zip']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with: {fetch-depth: 0, persist-credentials: false}
+      - uses: actions/setup-java@v5
+        with: {distribution: temurin, java-version: '17'}
+      - uses: actions/setup-node@v5
+        with: {node-version: '22', package-manager-cache: false}
+      - uses: gradle/actions/setup-gradle@v5
+        with: {gradle-version: '8.9'}
+      - name: Build APK
+        run: |
+          cat > "$RUNNER_TEMP/build.py" <<'PY'
+          import hashlib, os, pathlib, shutil, stat, subprocess, sys, zipfile
+          P = pathlib.Path
+          def fail(m): sys.exit("::error::" + m)
+          def run(cmd, cwd): subprocess.run(cmd, cwd=cwd, check=True)
+
+          log = subprocess.check_output(["git", "-c", "core.quotepath=false", "log",
+              "--diff-filter=AMR", "--name-only", "--pretty=format:", "--", "*.zip"], text=True)
+          name = next((n for n in log.splitlines() if n and P(n).is_file()), None)
+          if not name: fail("Нет ZIP-файла в корне репозитория")
+          print("::group::Проверка ZIP", name)
+          tmp = P(os.environ["RUNNER_TEMP"]).resolve()
+          src = tmp / "src"
+          with zipfile.ZipFile(name) as z:
+              items = z.infolist()
+              if len(items) > 20000 or sum(i.file_size for i in items) > 500_000_000:
+                  fail("Архив слишком большой после распаковки")
+              for i in items:
+                  p = i.filename.replace("\\", "/")
+                  if p.startswith("/") or ".." in p.split("/") or stat.S_ISLNK(i.external_attr >> 16):
+                      fail("Небезопасный путь в архиве: " + i.filename)
+              z.extractall(src)
+          print("::endgroup::")
+
+          root = src
+          while True:
+              kids = [k for k in root.iterdir() if k.name not in ("__MACOSX", ".DS_Store")]
+              if len(kids) == 1 and kids[0].is_dir(): root = kids[0]
+              else: break
+          has = lambda f: (root / f).is_file()
+
+          def wrap(site):
+              app = tmp / "wrapper"
+              pkg = "com.zip2apk.a" + hashlib.sha1(name.encode()).hexdigest()[:8]
+              def w(f, text):
+                  f = app / f
+                  f.parent.mkdir(parents=True, exist_ok=True)
+                  f.write_text(text)
+              w("settings.gradle", """pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          """)
+              w("gradle.properties", "android.useAndroidX=true\n")
+              w("app/build.gradle", """plugins { id 'com.android.application' version '8.7.3' }
+          android {
+            namespace 'com.zip2apk.web'
+            compileSdk 35
+            defaultConfig { applicationId '%s'; minSdk 24; targetSdk 35; versionCode 1; versionName '1.0' }
+          }
+          dependencies { implementation 'androidx.webkit:webkit:1.12.1' }
+          """ % pkg)
+              w("app/src/main/AndroidManifest.xml", """<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="ZIP2APK App" android:theme="@android:style/Theme.Black.NoTitleBar">
+              <activity android:name=".MainActivity" android:exported="true" android:configChanges="orientation|screenSize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          """)
+              w("app/src/main/java/com/zip2apk/web/MainActivity.java", """package com.zip2apk.web;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.webkit.*;
+          import androidx.webkit.WebViewAssetLoader;
+          public class MainActivity extends Activity {
+            private WebView web;
+            @Override protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              web = new WebView(this);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.getSettings().setDomStorageEnabled(true);
+              final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
+                  .addPathHandler("/", new WebViewAssetLoader.AssetsPathHandler(this)).build();
+              web.setWebViewClient(new WebViewClient() {
+                @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                  return loader.shouldInterceptRequest(r.getUrl());
+                }
+              });
+              setContentView(web);
+              web.loadUrl("https://appassets.androidplatform.net/index.html");
+            }
+            @Override public void onBackPressed() {
+              if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+            }
+          }
+          """)
+              shutil.copytree(site, app / "app/src/main/assets",
+                  ignore=shutil.ignore_patterns("node_modules", ".git", "__MACOSX"))
+              return app
+
+          if has("settings.gradle") or has("settings.gradle.kts"):
+              kind, proj = "Android/Gradle", root
+          elif has("package.json") and '"build"' in (root / "package.json").read_text(errors="ignore"):
+              kind = "веб-фреймворк"
+              run(["npm", "ci" if has("package-lock.json") else "install"], root)
+              run(["npm", "run", "build"], root)
+              site = next((root / d for d in ("dist", "build", "out") if (root / d / "index.html").is_file()), None)
+              if not site: fail("После сборки нет dist/, build/ или out/ с index.html")
+              proj = wrap(site)
+          elif has("index.html"):
+              kind, proj = "HTML/CSS/JS", wrap(root)
+          else:
+              fail("Тип проекта не распознан: нужен settings.gradle, package.json со скриптом build или index.html")
+          print("Тип проекта:", kind)
+
+          if (proj / "gradlew").is_file() and (proj / "gradle/wrapper/gradle-wrapper.jar").is_file():
+              script = proj / "gradlew"
+              script.write_bytes(script.read_bytes().replace(b"\r\n", b"\n"))
+              cmd = ["sh", "./gradlew"]
+          else:
+              cmd = ["gradle"]
+          run(cmd + ["assembleDebug", "--no-daemon", "--stacktrace"], proj)
+
+          apks = list(proj.glob("**/build/outputs/apk/**/*.apk"))
+          if not apks: fail("Gradle завершился, но APK не найден")
+          out = P("out"); out.mkdir(exist_ok=True)
+          for a in apks: shutil.copy(a, out / a.name)
+          PY
+          python3 "$RUNNER_TEMP/build.py"
+      - uses: actions/upload-artifact@v6
+        with: {name: 'apk-${{ github.run_id }}', path: out/*.apk, if-no-files-found: error}
+        
